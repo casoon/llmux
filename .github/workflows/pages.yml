@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       # No project build needed: the showcase reads the committed examples/*.out,
       # captured from `llmux --demo` with examples/capture.sh.
