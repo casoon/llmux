@@ -31,30 +31,30 @@ Intent-based local LLM router. llmux sits as an OpenAI-compatible proxy between 
 
 ## Status: Prototype (v0.1)
 
-- **OpenAI-compatible endpoint** `POST /v1/chat/completions` (+ `GET /healthz`)
+- **Endpoints**: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/messages` (native Anthropic ingress), `POST /v1/responses` (OpenAI Responses adapter), and `GET /healthz`
 - **Token estimation** across the **entire** request (message history **+ tool schemas**)
-- **Privacy filter**: detects secrets/keys by pattern → forces local-only providers
+- **Privacy filter**: built-in regex detection for real secret formats (`sk-...`, `ghp_...`, `AKIA...`, Slack tokens, JWTs, PEM private keys) plus configurable `block_cloud_patterns` (supports `re:<regex>`) → forces local-only providers
 - **Rule-based classification** into `task_type` (`simple_text`, `summarize`, `code_review`, `architecture`, `private_sensitive`)
 - **Dynamic, tier-based selector** (see below) instead of a fixed routing table
-- **Provider forwarding** to OpenAI-compatible backends (OpenRouter, OpenAI, Ollama)
-- **Smart retry + error classification**: transient errors (5xx/429/network) → same model with jittered backoff; 401/402/403 → next model; other 4xx → abort without fallback
+- **Provider forwarding** to OpenAI-compatible backends (OpenRouter, OpenAI, Ollama) **and native Anthropic** (`/v1/messages` with `developer` role, vision blocks, and live SSE streaming translation)
+- **Smart retry + circuit breaker + error classification**: transient errors (5xx/408/network) → same model with jittered backoff; 401/402/403/429 → rotate key, then next model; repeated failures temporarily open the per-model circuit breaker; other 4xx → abort without fallback
 - **Automatic fallback** along the valid candidate chain
-- **Exact-match cache** (SQLite, no embeddings): identical requests to the same model cost $0
-- **Optional semantic cache** (second stage): after an exact miss, an embedding comparison against prior requests to the same model returns a hit above a configurable similarity threshold (off by default)
+- **Exact-match cache** (SQLite, SHA-256 keys, no embeddings): identical requests to the same model cost $0; streaming buffer capped at 2 MiB
+- **Optional semantic cache** (second stage): after an exact miss, an embedding comparison against prior requests to the same model returns a hit above a configurable similarity threshold (off by default); bounded by `max_entries`
 - **Optional LLM classification**: a small local model can determine `task_type`, falling back to the rule-based path on error or timeout (off by default)
 - **Providers**: OpenAI-compatible backends (OpenRouter, OpenAI, Ollama) **and a native Anthropic adapter** (`/v1/messages` translation); **multiple weighted API keys** per provider with rotation, **model aliases**, and per-provider **parameter sanitization**
-- **Routing governance**: budget-pressure tier downgrade, project-scoped policies, routing profiles, latency as a routing/reporting dimension, and a model **capability catalog** (tools/json/vision)
+- **Routing governance**: budget-pressure tier downgrade, project-scoped policies, routing profiles, latency as a routing/reporting dimension (24h sliding window), and a model **capability catalog** (tools/json/vision/`streaming_usage`)
 - **Plugin pipeline**: budget, cache and logging expressed as ordered pre/post hooks — new cross-cutting concerns insert without touching the core request path
-- **Skill injection**: behavioral contracts (e.g. "think before coding", "surgical changes only") injected as a system-prompt prefix — activatable per request, session-sticky, or active by default
+- **Skill injection**: behavioral contracts (e.g. "think before coding", "surgical changes only") injected as a system/developer-prompt prefix (supports content-block arrays and `cache_control`) — activatable per request, session-sticky (TTL-bounded), or active by default, with strict name/path validation
 - **Per-request overrides** via `x-llmux-*` headers (force model, disable cache/fallback, cost cap)
-- **Streaming passthrough** (`stream: true`)
-- **SQLite logging** of every request (model, tier, tokens, cost, budget pressure, `degraded`, fallback, `attempts`, `attempt_trail`, `cache_hit`, `stop_reason`, session, errors)
-- **Read-only Stats API** (`/api/stats/*`) and an **embedded web dashboard** served from the binary at `/`
+- **Streaming passthrough** (`stream: true`) for OpenAI-compatible **and** native Anthropic providers; `stream_options.include_usage` is sent only for models declaring `streaming_usage`
+- **SQLite logging** (WAL mode, indexes, `busy_timeout`) of every request (model, tier, tokens, cached-token-aware real cost, budget pressure, `degraded`, fallback, `attempts`, `attempt_trail`, `cache_hit`, `stop_reason`, `skill`, session, errors)
+- **Read-only Stats API** (`/api/stats/*`) and an **embedded web dashboard** served from the binary at `/` (including quality signals, latency breakdown, and active skill badge)
 - **Zero-setup demo**: `llmux --demo` routes through a built-in echo provider (no keys/cloud, in-memory) so routing and the dashboard work out of the box; `llmux init` scaffolds a config in your user directory
 
 Not yet included (by design): multi-user.
 
-> **Note:** The automated suite (101 Rust tests + Playwright dashboard e2e) runs against mock providers; point llmux at a real provider for live end-to-end checks.
+> **Note:** The automated suite (107 Rust tests + Playwright dashboard e2e) runs against mock providers; point llmux at a real provider for live end-to-end checks.
 
 ## Agentic Workflows
 
@@ -112,14 +112,15 @@ Single binary with modules (matching planned crates, separable later):
 
 | Module         | Responsibility                                          |
 |----------------|---------------------------------------------------------|
-| `api`          | HTTP layer, request pipeline (ordered budget/cache/logging plugins with pre/post hooks), embedded dashboard |
-| `classifier`   | Prompt → `task_type` + tool-use detection               |
-| `privacy`      | Sensitive content detection                             |
-| `router`       | Dynamic selector (tier/tools/budget) + sessions         |
-| `providers`    | Forwarding to OpenAI-compatible providers               |
-| `cost`         | Token estimation (messages + tools)                     |
-| `cache`        | Exact-match cache key + normalization                   |
-| `logging`      | SQLite persistence, budget sums, response cache         |
+| `api/`         | HTTP layer (`mod.rs`), `pipeline.rs`, `streaming.rs`, `echo.rs`, `stats.rs`, `dashboard.rs`, `tests.rs` |
+| `classifier`   | Prompt → `task_type` + tool-use/capability detection    |
+| `privacy`      | Secret-regex + pattern-based sensitive content detection |
+| `skills`       | Behavioral skill loading (path-safe) & injection        |
+| `router`       | Dynamic selector (tier/tools/budget), sessions, circuit breaker |
+| `providers`    | OpenAI-compatible & native Anthropic adapters (incl. SSE) |
+| `cost`         | Token estimation (messages + tools) & cached-token extraction |
+| `cache`        | SHA-256 exact-match cache key + semantic cosine helpers |
+| `logging`      | SQLite persistence (WAL, indexes), budget sums, cache   |
 | `config`       | YAML configuration (model catalog, task rules)          |
 
 ## Getting Started

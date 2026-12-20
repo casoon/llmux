@@ -29,7 +29,7 @@ curl -s localhost:3456/v1/chat/completions \\
 <Base>
   <Hero
     title="Route every prompt to the cheapest model that can handle it."
-    lead="llmux is a local, OpenAI-compatible proxy between your tools and your providers. It classifies each request, applies privacy, capability and budget rules, and forwards it to the cheapest viable model, provider and cost tier."
+    lead="llmux is a local gateway between your tools and your providers — speaking OpenAI (/v1/chat/completions, /v1/responses, /v1/models) and Anthropic (/v1/messages). It classifies each request, enforces privacy, capability and budget rules, and routes it to the cheapest viable model."
   >
     <Install
       label="Install from source"
@@ -56,7 +56,7 @@ curl -s localhost:3456/v1/chat/completions \\
       { value: '5', label: 'task types, from simple_text to architecture' },
       { value: '5', label: 'cost tiers in the model catalog' },
       { value: '8', label: 'read-only Stats API endpoints' },
-      { value: '101', label: 'Rust tests passing (cargo test, 2026-09-27)' },
+      { value: '107', label: 'Rust tests passing (cargo test, 2026-12-20)' },
     ]}
   />
 
@@ -68,15 +68,15 @@ curl -s localhost:3456/v1/chat/completions \\
       },
       {
         title: 'Privacy and capability filters first',
-        body: 'Secrets matching block_cloud_patterns force local-only routing. Requests with tools, JSON schema or images only reach models that declare those capabilities.',
+        body: 'Built-in secret regexes (sk-, ghp_, AKIA, JWT, PEM) plus block_cloud_patterns (with re: regex support) force local-only routing. Requests with tools, JSON schema or images only reach capable models.',
       },
       {
         title: 'Budgets that degrade instead of failing',
-        body: 'Daily and monthly spend is summed from the SQLite log. Above configurable thresholds the tier ceiling drops; a 402 comes only when even the cheapest model would exceed the remaining budget.',
+        body: 'Daily and monthly spend sums real cached-token-aware cost from SQLite (WAL mode). Above configurable thresholds the tier ceiling drops; a 402 comes only when even the cheapest model exceeds remaining budget.',
       },
       {
-        title: 'Retry, fallback, cache and a log you can query',
-        body: 'Transient errors retry with backoff, exhausted providers fall through to the next candidate, identical requests come from the cache, and every decision lands in SQLite with its policy result.',
+        title: 'Retry, circuit breaker, cache and skill injection',
+        body: 'Transient errors retry with backoff, repeated failures trip a per-model circuit breaker, SHA-256 exact/semantic cache cuts repeat cost, and behavioral skills inject cleanly at the proxy level.',
       },
     ]}
   />
