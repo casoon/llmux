@@ -5,10 +5,12 @@
 import {
   api,
   type BudgetSeries,
+  type LatencyStats,
   type ModelStat,
   type Overview,
   type PolicyStats,
   type ProjectStat,
+  type QualityStats,
   type RequestRow,
   type RouteResult,
 } from './api';
@@ -44,6 +46,8 @@ export function dashboard() {
     policy: null as PolicyStats | null,
     projects: [] as ProjectStat[],
     budget: null as BudgetSeries | null,
+    quality: null as QualityStats | null,
+    latency: null as LatencyStats | null,
 
     search: '',
     resultFilter: 'all' as RouteResult | 'all',
@@ -75,9 +79,11 @@ export function dashboard() {
         api.policy(),
         api.projects(),
         api.budgetSeries(),
+        api.quality(),
+        api.latency(),
       ]);
 
-      const [ov, rq, md, pol, pr, bs] = results;
+      const [ov, rq, md, pol, pr, bs, qu, lat] = results;
       const anyOk = results.some((r) => r.status === 'fulfilled');
 
       if (!anyOk) {
@@ -97,6 +103,8 @@ export function dashboard() {
       if (pol.status === 'fulfilled') this.policy = pol.value;
       if (pr.status === 'fulfilled') this.projects = pr.value;
       if (bs.status === 'fulfilled') this.budget = bs.value;
+      if (qu.status === 'fulfilled') this.quality = qu.value;
+      if (lat.status === 'fulfilled') this.latency = lat.value;
 
       this.error = '';
       this.stale = results.some((r) => r.status === 'rejected');

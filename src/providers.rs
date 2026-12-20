@@ -126,6 +126,22 @@ pub async fn forward(
     // OpenAI-kompatibel: Modellfeld auf den providerspezifischen Namen umschreiben.
     if let Value::Object(map) = &mut body {
         map.insert("model".into(), Value::String(target.model.clone()));
+        // `stream_options.include_usage` nur senden, wenn das Zielmodell die Capability
+        // `streaming_usage` explizit deklariert — sonst lehnen manche Backends mit 400 ab.
+        let is_stream = map.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        if is_stream {
+            let supports_usage = cfg
+                .models
+                .iter()
+                .find(|m| m.provider == target.provider && m.model == target.model)
+                .map(|m| m.has_capability("streaming_usage"))
+                .unwrap_or(false);
+            if supports_usage {
+                map.insert("stream_options".into(), json!({ "include_usage": true }));
+            } else {
+                map.remove("stream_options");
+            }
+        }
     }
 
     let url = format!(
@@ -156,7 +172,7 @@ pub fn to_anthropic_request(body: &Value, model: &str) -> Value {
     if let Some(arr) = body.get("messages").and_then(Value::as_array) {
         for m in arr {
             match m.get("role").and_then(Value::as_str).unwrap_or("user") {
-                "system" => {
+                "system" | "developer" => {
                     let text = message_text(m);
                     if !text.is_empty() {
                         if !system.is_empty() {
@@ -186,12 +202,7 @@ pub fn to_anthropic_request(body: &Value, model: &str) -> Value {
                     push_blocks(&mut messages, "user", vec![block]);
                 }
                 _ => {
-                    let text = message_text(m);
-                    let blocks = if text.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![json!({ "type": "text", "text": text })]
-                    };
+                    let blocks = openai_user_blocks(m);
                     push_blocks(&mut messages, "user", blocks);
                 }
             }
@@ -268,6 +279,14 @@ pub fn to_openai_response(resp: &Value, created: u64) -> Value {
 
     let prompt = resp.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let completion = resp.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = resp
+        .pointer("/usage/cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = resp
+        .pointer("/usage/cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
 
     let mut message = json!({
         "role": "assistant",
@@ -277,16 +296,377 @@ pub fn to_openai_response(resp: &Value, created: u64) -> Value {
         message.as_object_mut().unwrap().insert("tool_calls".into(), json!(tool_calls));
     }
 
+    let mut usage = json!({
+        "prompt_tokens": prompt + cache_read + cache_creation,
+        "completion_tokens": completion,
+        "total_tokens": prompt + cache_read + cache_creation + completion
+    });
+    if cache_read > 0 {
+        usage.as_object_mut().unwrap().insert(
+            "prompt_tokens_details".into(),
+            json!({ "cached_tokens": cache_read }),
+        );
+    }
+
     json!({
         "id": resp.get("id").cloned().unwrap_or_else(|| json!("")),
         "object": "chat.completion",
         "created": created,
         "model": resp.get("model").cloned().unwrap_or_else(|| json!("")),
         "choices": [{ "index": 0, "message": message, "finish_reason": finish }],
+        "usage": usage
+    })
+}
+
+/// Übersetzt den Content einer OpenAI-`user`-Message in Anthropic-Content-Blöcke
+/// (inkl. Text- und Bild-Parts `image_url`/`image`/`input_image`).
+fn openai_user_blocks(msg: &Value) -> Vec<Value> {
+    match msg.get("content") {
+        Some(Value::String(s)) if !s.is_empty() => vec![json!({ "type": "text", "text": s })],
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| match p.get("type").and_then(Value::as_str) {
+                Some("text") => p
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|t| json!({ "type": "text", "text": t })),
+                Some("image_url") | Some("input_image") => {
+                    let url = p
+                        .pointer("/image_url/url")
+                        .or_else(|| p.get("image_url"))
+                        .and_then(Value::as_str)?;
+                    if let Some(rest) = url.strip_prefix("data:") {
+                        let (meta, data) = rest.split_once(";base64,")?;
+                        Some(json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": meta, "data": data }
+                        }))
+                    } else {
+                        Some(json!({
+                            "type": "image",
+                            "source": { "type": "url", "url": url }
+                        }))
+                    }
+                }
+                Some("image") => Some(p.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Zustand für die Übersetzung eines Anthropic-SSE-Streams in OpenAI-Chat-Completion-Chunks.
+#[derive(Default)]
+pub struct AnthropicStreamState {
+    pub id: String,
+    pub model: String,
+    pub created: u64,
+    pub prompt_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub completion_tokens: u64,
+    pub tool_index: Option<u32>,
+    pub stop_reason: Option<String>,
+}
+
+/// Übersetzt ein einzelnes Anthropic-SSE-Event-JSON (`data: {...}`) in null oder mehr
+/// OpenAI-SSE-`data: ...`-Zeilen.
+pub fn translate_anthropic_sse_event(
+    state: &mut AnthropicStreamState,
+    event: &Value,
+) -> Vec<String> {
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    match kind {
+        "message_start" => {
+            if let Some(msg) = event.get("message") {
+                if let Some(id) = msg.get("id").and_then(Value::as_str) {
+                    state.id = id.to_string();
+                }
+                if let Some(model) = msg.get("model").and_then(Value::as_str) {
+                    state.model = model.to_string();
+                }
+                state.prompt_tokens = msg
+                    .pointer("/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                state.cache_read_tokens = msg
+                    .pointer("/usage/cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+            let chunk = json!({
+                "id": state.id,
+                "object": "chat.completion.chunk",
+                "created": state.created,
+                "model": state.model,
+                "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": null }]
+            });
+            out.push(format!("data: {chunk}\n\n"));
+        }
+        "content_block_start" => {
+            if let Some(cb) = event.get("content_block") {
+                if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    let idx = state.tool_index.map(|i| i + 1).unwrap_or(0);
+                    state.tool_index = Some(idx);
+                    let id = cb.get("id").and_then(Value::as_str).unwrap_or("");
+                    let name = cb.get("name").and_then(Value::as_str).unwrap_or("");
+                    let chunk = json!({
+                        "id": state.id,
+                        "object": "chat.completion.chunk",
+                        "created": state.created,
+                        "model": state.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": idx,
+                                    "id": id,
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": "" }
+                                }]
+                            },
+                            "finish_reason": null
+                        }]
+                    });
+                    out.push(format!("data: {chunk}\n\n"));
+                }
+            }
+        }
+        "content_block_delta" => {
+            if let Some(delta) = event.get("delta") {
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            let chunk = json!({
+                                "id": state.id,
+                                "object": "chat.completion.chunk",
+                                "created": state.created,
+                                "model": state.model,
+                                "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }]
+                            });
+                            out.push(format!("data: {chunk}\n\n"));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
+                            let idx = state.tool_index.unwrap_or(0);
+                            let chunk = json!({
+                                "id": state.id,
+                                "object": "chat.completion.chunk",
+                                "created": state.created,
+                                "model": state.model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": idx,
+                                            "function": { "arguments": part }
+                                        }]
+                                    },
+                                    "finish_reason": null
+                                }]
+                            });
+                            out.push(format!("data: {chunk}\n\n"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "message_delta" => {
+            if let Some(sr) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                state.stop_reason = Some(
+                    match sr {
+                        "max_tokens" => "length",
+                        "tool_use" => "tool_calls",
+                        "refusal" => "content_filter",
+                        _ => "stop",
+                    }
+                    .to_string(),
+                );
+            }
+            if let Some(ct) = event.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                state.completion_tokens = ct;
+            }
+        }
+        "message_stop" => {
+            let prompt = state.prompt_tokens + state.cache_read_tokens;
+            let mut usage = json!({
+                "prompt_tokens": prompt,
+                "completion_tokens": state.completion_tokens,
+                "total_tokens": prompt + state.completion_tokens
+            });
+            if state.cache_read_tokens > 0 {
+                usage.as_object_mut().unwrap().insert(
+                    "prompt_tokens_details".into(),
+                    json!({ "cached_tokens": state.cache_read_tokens }),
+                );
+            }
+            let chunk = json!({
+                "id": state.id,
+                "object": "chat.completion.chunk",
+                "created": state.created,
+                "model": state.model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": state.stop_reason.clone().unwrap_or_else(|| "stop".into())
+                }],
+                "usage": usage
+            });
+            out.push(format!("data: {chunk}\n\n"));
+            out.push("data: [DONE]\n\n".into());
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Übersetzt einen Anthropic-`/v1/messages`-Request ins OpenAI-`chat/completions`-Format
+/// (für den nativen `/v1/messages`-Ingress, z. B. Claude Code).
+pub fn from_anthropic_request(body: &Value) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(sys) = body.get("system") {
+        match sys {
+            Value::String(s) if !s.is_empty() => {
+                messages.push(json!({ "role": "system", "content": s }));
+            }
+            Value::Array(blocks) => {
+                messages.push(json!({ "role": "system", "content": blocks }));
+            }
+            _ => {}
+        }
+    }
+    if let Some(arr) = body.get("messages").and_then(Value::as_array) {
+        for m in arr {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            match m.get("content") {
+                Some(Value::String(s)) => {
+                    messages.push(json!({ "role": role, "content": s }));
+                }
+                Some(Value::Array(blocks)) => {
+                    let mut text = String::new();
+                    let mut tool_calls: Vec<Value> = Vec::new();
+                    let mut tool_results: Vec<Value> = Vec::new();
+                    for b in blocks {
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                    text.push_str(t);
+                                }
+                            }
+                            Some("tool_use") => {
+                                let id = b.get("id").and_then(Value::as_str).unwrap_or("");
+                                let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                                let args = b
+                                    .get("input")
+                                    .map(Value::to_string)
+                                    .unwrap_or_else(|| "{}".into());
+                                tool_calls.push(json!({
+                                    "id": id,
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": args }
+                                }));
+                            }
+                            Some("tool_result") => {
+                                let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
+                                let content = match b.get("content") {
+                                    Some(Value::String(s)) => s.clone(),
+                                    Some(v) => v.to_string(),
+                                    None => String::new(),
+                                };
+                                tool_results.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": id,
+                                    "content": content
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !tool_calls.is_empty() {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": if text.is_empty() { Value::Null } else { json!(text) },
+                            "tool_calls": tool_calls
+                        }));
+                    } else if !text.is_empty() {
+                        messages.push(json!({ "role": role, "content": text }));
+                    }
+                    messages.extend(tool_results);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = json!({ "messages": messages });
+    let obj = out.as_object_mut().unwrap();
+    for k in ["model", "max_tokens", "temperature", "top_p", "stream"] {
+        if let Some(v) = body.get(k) {
+            obj.insert(k.into(), v.clone());
+        }
+    }
+    if let Some(stop) = body.get("stop_sequences") {
+        obj.insert("stop".into(), stop.clone());
+    }
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        let mapped: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let name = t.get("name")?.as_str()?;
+                let mut f = json!({
+                    "name": name,
+                    "parameters": t.get("input_schema").cloned().unwrap_or_else(|| json!({ "type": "object" }))
+                });
+                if let Some(d) = t.get("description") {
+                    f.as_object_mut().unwrap().insert("description".into(), d.clone());
+                }
+                Some(json!({ "type": "function", "function": f }))
+            })
+            .collect();
+        if !mapped.is_empty() {
+            obj.insert("tools".into(), json!(mapped));
+        }
+    }
+    out
+}
+
+/// Übersetzt eine OpenAI-`chat.completion`-Antwort ins Anthropic-`/v1/messages`-Format.
+pub fn to_anthropic_response(resp: &Value) -> Value {
+    let mut content: Vec<Value> = Vec::new();
+    if let Some(msg) = resp.pointer("/choices/0/message") {
+        if let Some(text) = msg.get("content").and_then(Value::as_str) {
+            if !text.is_empty() {
+                content.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                content.push(openai_tool_call_to_anthropic(tc));
+            }
+        }
+    }
+    let stop_reason = match resp.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+        Some("length") => "max_tokens",
+        Some("tool_calls") => "tool_use",
+        Some("content_filter") => "refusal",
+        _ => "end_turn",
+    };
+    let input_tokens = resp.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = resp.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+    json!({
+        "id": resp.get("id").cloned().unwrap_or_else(|| json!("msg_llmux")),
+        "type": "message",
+        "role": "assistant",
+        "model": resp.get("model").cloned().unwrap_or_else(|| json!("")),
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": Value::Null,
         "usage": {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": prompt + completion
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens
         }
     })
 }

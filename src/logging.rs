@@ -43,11 +43,20 @@ pub struct RequestLog {
     /// `tools_expected` ergibt das das Qualitätssignal „Tool erwartet, keiner
     /// gekommen" — ein beobachtbarer Proxy, keine semantische Bewertung. (#29)
     pub tool_call_present: bool,
+    /// Aktiver Skill-Name zum Zeitpunkt des Requests (injizierter Verhaltensrahmen).
+    pub skill: Option<String>,
 }
 
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Self> {
         let conn = Connection::open(path)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            "#,
+        )?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS requests (
@@ -78,7 +87,8 @@ impl Store {
                 policy_result      TEXT,
                 project            TEXT,
                 tools_expected     INTEGER,
-                tool_call_present  INTEGER
+                tool_call_present  INTEGER,
+                skill              TEXT
             );
 
             CREATE TABLE IF NOT EXISTS cache (
@@ -111,9 +121,18 @@ impl Store {
             "ALTER TABLE requests ADD COLUMN project TEXT",
             "ALTER TABLE requests ADD COLUMN tools_expected INTEGER",
             "ALTER TABLE requests ADD COLUMN tool_call_present INTEGER",
+            "ALTER TABLE requests ADD COLUMN skill TEXT",
         ] {
             let _ = conn.execute(stmt, []);
         }
+
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+            CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
+            CREATE INDEX IF NOT EXISTS idx_requests_model_lat ON requests(provider, model, status, latency_ms);
+            "#,
+        )?;
 
         Ok(Store {
             conn: Mutex::new(conn),
@@ -138,8 +157,8 @@ impl Store {
                 degraded, budget_pressure, estimated_tokens, prompt_tokens,
                 completion_tokens, estimated_cost_usd, real_cost_usd, latency_ms,
                 status, cache_hit, attempts, attempt_trail, stop_reason, error,
-                forced, policy_result, project, tools_expected, tool_call_present)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)"#,
+                forced, policy_result, project, tools_expected, tool_call_present, skill)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)"#,
             rusqlite::params![
                 ts,
                 log.tool,
@@ -168,6 +187,7 @@ impl Store {
                 log.project,
                 log.tools_expected as i64,
                 log.tool_call_present as i64,
+                log.skill,
             ],
         )?;
         Ok(())
@@ -264,17 +284,27 @@ impl Store {
         exact + semantic
     }
 
-    /// Hält die Cache-Tabelle unter `max` Zeilen, indem die ältesten (nach
-    /// created_ts) entfernt werden. Gibt die Anzahl entfernter Zeilen zurück.
+    /// Hält die Cache-Tabellen (`cache` und `semantic_cache`) jeweils unter `max`
+    /// Zeilen, indem die ältesten (nach `created_ts`) entfernt werden.
     pub fn enforce_cache_cap(&self, max: usize) -> usize {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            r#"DELETE FROM cache WHERE key IN (
-                   SELECT key FROM cache ORDER BY created_ts DESC LIMIT -1 OFFSET ?1
-               )"#,
-            [max as i64],
-        )
-        .unwrap_or(0)
+        let exact = conn
+            .execute(
+                r#"DELETE FROM cache WHERE key IN (
+                       SELECT key FROM cache ORDER BY created_ts DESC LIMIT -1 OFFSET ?1
+                   )"#,
+                [max as i64],
+            )
+            .unwrap_or(0);
+        let semantic = conn
+            .execute(
+                r#"DELETE FROM semantic_cache WHERE id IN (
+                       SELECT id FROM semantic_cache ORDER BY created_ts DESC LIMIT -1 OFFSET ?1
+                   )"#,
+                [max as i64],
+            )
+            .unwrap_or(0);
+        exact + semantic
     }
 
     /// Reale Kostensumme seit Tagesbeginn (UTC).
@@ -391,7 +421,7 @@ impl Store {
             "SELECT id, ts, tool, session, task_type, model, provider, tier, used_fallback, \
              degraded, estimated_cost_usd, real_cost_usd, prompt_tokens, completion_tokens, \
              latency_ms, status, cache_hit, attempts, attempt_trail, stop_reason, error, \
-             forced, policy_result, project \
+             forced, policy_result, project, skill \
              FROM requests ORDER BY id DESC LIMIT ?1",
         ) {
             Ok(s) => s,
@@ -416,6 +446,7 @@ impl Store {
                 "tool": r.get::<_, Option<String>>(2)?,
                 "session": r.get::<_, Option<String>>(3)?,
                 "project": r.get::<_, Option<String>>(23)?,
+                "skill": r.get::<_, Option<String>>(24)?,
                 "task_type": r.get::<_, Option<String>>(4)?,
                 "model": r.get::<_, Option<String>>(5)?,
                 "provider": r.get::<_, Option<String>>(6)?,
@@ -600,17 +631,18 @@ impl Store {
     }
 
     /// p50-Latenz (ms) je (Provider, Modell) aus erfolgreichen Provider-Antworten
-    /// (Cache-Treffer ausgenommen, da ~instant). Für das latenz-orientierte Routing
-    /// im `interactive`-Profil (#30). Modelle ohne Historie fehlen in der Map.
+    /// der letzten 24 Stunden (Cache-Treffer ausgenommen, da ~instant). Für das
+    /// latenz-orientierte Routing im `interactive`-Profil (#30).
     pub fn model_latency_p50(&self) -> HashMap<(String, String), u64> {
+        let since = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
         let conn = self.conn.lock().unwrap();
         let mut by_group: HashMap<(String, String), Vec<i64>> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT provider, model, latency_ms FROM requests \
-             WHERE status BETWEEN 200 AND 299 AND latency_ms>0 AND cache_hit=0 \
+             WHERE ts >= ?1 AND status BETWEEN 200 AND 299 AND latency_ms>0 AND cache_hit=0 \
              AND model IS NOT NULL AND model<>''",
         ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+            if let Ok(rows) = stmt.query_map([&since], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
             }) {
                 for (p, m, l) in rows.flatten() {

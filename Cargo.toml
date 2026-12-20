@@ -24,3 +24,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 rust-embed = "8"
+sha2 = "0.10"
+regex = "1"

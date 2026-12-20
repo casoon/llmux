@@ -63,6 +63,16 @@ pub fn effective_input_tokens(input_tokens: u64, prefix_tokens: u64, billed_frac
     (marginal as f64 + prefix as f64 * billed_fraction).round() as u64
 }
 
+/// Extrahiert die tatsächlich vom Provider als „cached read" gemeldeten Input-Tokens
+/// aus einer OpenAI- oder Anthropic-`usage`-Struktur.
+pub fn extract_cached_tokens(payload: &Value) -> u64 {
+    payload
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .or_else(|| payload.pointer("/usage/cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 fn content_len(content: Option<&Value>) -> usize {
     match content {
         Some(Value::String(s)) => s.len(),

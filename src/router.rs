@@ -8,15 +8,31 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, ModelEntry, Profile, ProjectProfile};
 use crate::cost;
 use crate::logging::Store;
 
-/// In-Memory-Gedächtnis pro Agent-Session (Tool-Call-Konsistenz im Loop).
-#[derive(Default)]
+const SESSION_TTL: Duration = Duration::from_secs(6 * 3600);
+const SESSION_MAX_ENTRIES: usize = 4096;
+
+/// In-Memory-Gedächtnis pro Agent-Session (Tool-Call-Konsistenz im Loop),
+/// begrenzt über TTL und Maximalanzahl Einträge.
 pub struct SessionStore {
     inner: Mutex<HashMap<String, StickyChoice>>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            ttl: SESSION_TTL,
+            max_entries: SESSION_MAX_ENTRIES,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -24,25 +40,108 @@ struct StickyChoice {
     provider: String,
     model: String,
     tier: u8,
+    last_used: Instant,
 }
 
 impl SessionStore {
     pub fn get(&self, id: &str) -> Option<(String, String, u8)> {
-        self.inner
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|c| (c.provider.clone(), c.model.clone(), c.tier))
+        let mut map = self.inner.lock().unwrap();
+        let now = Instant::now();
+        if let Some(c) = map.get_mut(id) {
+            if now.duration_since(c.last_used) <= self.ttl {
+                c.last_used = now;
+                return Some((c.provider.clone(), c.model.clone(), c.tier));
+            }
+            map.remove(id);
+        }
+        None
     }
     pub fn set(&self, id: &str, provider: &str, model: &str, tier: u8) {
-        self.inner.lock().unwrap().insert(
+        let mut map = self.inner.lock().unwrap();
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.last_used) <= self.ttl);
+        if map.len() >= self.max_entries && !map.contains_key(id) {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(
             id.to_string(),
             StickyChoice {
                 provider: provider.into(),
                 model: model.into(),
                 tier,
+                last_used: now,
             },
         );
+    }
+}
+
+/// Einfacher In-Memory-Circuit-Breaker je `(provider, model)`:
+/// Nach `failure_threshold` aufeinanderfolgenden transienten Fehlern (5xx/429/Netzwerk)
+/// wird das Target für `cooldown` vorübergehend übersprungen.
+pub struct CircuitBreaker {
+    inner: Mutex<HashMap<(String, String), BreakerState>>,
+    failure_threshold: u32,
+    cooldown: Duration,
+}
+
+struct BreakerState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+impl Default for CircuitBreaker {
+    fn default() -> Self {
+        Self::new(3, Duration::from_secs(45))
+    }
+}
+
+impl CircuitBreaker {
+    pub fn new(failure_threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            failure_threshold: failure_threshold.max(1),
+            cooldown,
+        }
+    }
+
+    pub fn is_open(&self, provider: &str, model: &str) -> bool {
+        let mut map = self.inner.lock().unwrap();
+        let key = (provider.to_string(), model.to_string());
+        if let Some(state) = map.get_mut(&key) {
+            if let Some(until) = state.open_until {
+                if Instant::now() < until {
+                    return true;
+                }
+                // Half-open: nach Cooldown wieder zulassen.
+                state.open_until = None;
+                state.consecutive_failures = 0;
+            }
+        }
+        false
+    }
+
+    pub fn record_success(&self, provider: &str, model: &str) {
+        let mut map = self.inner.lock().unwrap();
+        map.remove(&(provider.to_string(), model.to_string()));
+    }
+
+    pub fn record_failure(&self, provider: &str, model: &str) {
+        let mut map = self.inner.lock().unwrap();
+        let key = (provider.to_string(), model.to_string());
+        let entry = map.entry(key).or_insert(BreakerState {
+            consecutive_failures: 0,
+            open_until: None,
+        });
+        entry.consecutive_failures += 1;
+        if entry.consecutive_failures >= self.failure_threshold {
+            entry.open_until = Some(Instant::now() + self.cooldown);
+        }
     }
 }
 

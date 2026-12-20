@@ -29,6 +29,14 @@ budgets:
 routing:
   default_profile: balanced
 
+# Skill-Injection: injiziert Verhaltensregeln als System-Prompt-Prefix in jeden Request.
+# Aktivierbar per Header x-llmux-skill:<name> oder persistent per Session.
+# x-llmux-skill:off deaktiviert explizit (auch wenn default gesetzt).
+skills:
+  default: precise           # Aktiver Skill für alle Requests; per x-llmux-skill:off deaktivierbar.
+  directory: config/skills   # Verzeichnis mit <name>.md-Dateien.
+  inject_as: system_prepend  # system_prepend (Default) oder system_append.
+
 # Smart Retry: transiente Fehler (5xx/429/Netzwerk) -> gleiches Modell mit Backoff;
 # 401/402/403 -> nächstes Modell; sonstige 4xx -> Abbruch ohne Fallback.
 retry:

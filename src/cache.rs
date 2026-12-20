@@ -1,8 +1,7 @@
 //! Exact-Match-Cache: deterministischer Schlüssel über den normalisierten Request,
 //! pro gewähltem Modell. Kein Embedding — nur identische Anfragen treffen.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -17,13 +16,17 @@ pub fn conversation_len(body: &Value) -> usize {
         .unwrap_or(0)
 }
 
-/// Cache-Schlüssel aus gewähltem Modell + outputrelevanten Request-Feldern.
-/// Volatile Felder (stream, eingehender model-Name, user, metadata) bleiben außen vor.
+/// Cache-Schlüssel aus gewähltem Modell + outputrelevanten Request-Feldern (SHA-256,
+/// plattform- und versionsstabil). Volatile Felder bleiben außen vor.
 pub fn cache_key(model: &ModelEntry, body: &Value) -> String {
     let norm = normalized(body).to_string();
-    let mut h = DefaultHasher::new();
-    norm.hash(&mut h);
-    format!("{}/{}:{:016x}", model.provider, model.model, h.finish())
+    let digest = Sha256::digest(norm.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("{}/{}:{}", model.provider, model.model, hex)
 }
 
 // ---------------------------------------------------------------------------

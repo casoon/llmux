@@ -394,6 +394,49 @@ const nav = [
             </div>
           </section>
           </div>
+
+          <section class="grid gap-4 lg:grid-cols-2" aria-label="Quality and latency">
+            <div class="panel p-4">
+              <div class="mb-3 flex items-center justify-between">
+                <div>
+                  <h2 class="text-sm font-semibold text-text">Quality signals</h2>
+                  <p class="text-xs text-muted">Operational proxies from logged responses</p>
+                </div>
+                <span class="chip border-border bg-bg-raised text-muted" x-text="'missing tools: ' + (quality?.tool_call_missing ?? 0)"></span>
+              </div>
+              <div class="grid gap-2 text-xs" x-show="quality">
+                <template x-for="sr in (quality?.stop_reasons ?? []).slice(0, 5)" :key="sr.stop_reason">
+                  <div class="flex items-center justify-between rounded-md bg-bg-raised px-3 py-2">
+                    <span class="font-mono text-muted" x-text="sr.stop_reason"></span>
+                    <span class="metric-value text-text" x-text="sr.count"></span>
+                  </div>
+                </template>
+                <p class="text-muted" x-show="(quality?.stop_reasons ?? []).length === 0">No quality signals yet.</p>
+              </div>
+            </div>
+
+            <div class="panel p-4">
+              <div class="mb-3 flex items-center justify-between">
+                <div>
+                  <h2 class="text-sm font-semibold text-text">Latency breakdown</h2>
+                  <p class="text-xs text-muted">p50 / p95 by provider (cache excluded)</p>
+                </div>
+                <div class="flex gap-1.5">
+                  <span class="chip border-border bg-bg-raised text-muted" x-text="'cache p50 ' + fmtLatency(latency?.cache_hit_p50_ms)"></span>
+                  <span class="chip border-border bg-bg-raised text-muted" x-text="'live p50 ' + fmtLatency(latency?.provider_p50_ms)"></span>
+                </div>
+              </div>
+              <div class="grid gap-2 text-xs" x-show="latency">
+                <template x-for="row in (latency?.by_provider ?? []).slice(0, 5)" :key="row.provider">
+                  <div class="flex items-center justify-between rounded-md bg-bg-raised px-3 py-2">
+                    <span class="font-medium text-text" x-text="row.provider"></span>
+                    <span class="metric-value text-muted" x-text="fmtLatency(row.p50_ms) + ' / ' + fmtLatency(row.p95_ms) + ' (' + row.samples + ')'"></span>
+                  </div>
+                </template>
+                <p class="text-muted" x-show="(latency?.by_provider ?? []).length === 0">No latency samples yet.</p>
+              </div>
+            </div>
+          </section>
         </div>
       </main>
 
@@ -432,6 +475,7 @@ const nav = [
                   <span class="chip border-border bg-bg-raised text-muted" x-show="selected?.used_fallback">fallback</span>
                   <span class="chip border-border bg-bg-raised text-muted" x-show="selected?.degraded">degraded</span>
                   <span class="chip border-border bg-bg-raised text-muted" x-show="selected?.forced">forced</span>
+                  <span class="chip border-border bg-bg-raised text-accent" x-show="selected?.skill" x-text="'skill: ' + (selected?.skill ?? '')"></span>
                 </div>
               </div>
 

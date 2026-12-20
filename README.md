@@ -45,6 +45,7 @@ Intent-based local LLM router. llmux sits as an OpenAI-compatible proxy between 
 - **Providers**: OpenAI-compatible backends (OpenRouter, OpenAI, Ollama) **and a native Anthropic adapter** (`/v1/messages` translation); **multiple weighted API keys** per provider with rotation, **model aliases**, and per-provider **parameter sanitization**
 - **Routing governance**: budget-pressure tier downgrade, project-scoped policies, routing profiles, latency as a routing/reporting dimension, and a model **capability catalog** (tools/json/vision)
 - **Plugin pipeline**: budget, cache and logging expressed as ordered pre/post hooks — new cross-cutting concerns insert without touching the core request path
+- **Skill injection**: behavioral contracts (e.g. "think before coding", "surgical changes only") injected as a system-prompt prefix — activatable per request, session-sticky, or active by default
 - **Per-request overrides** via `x-llmux-*` headers (force model, disable cache/fallback, cost cap)
 - **Streaming passthrough** (`stream: true`)
 - **SQLite logging** of every request (model, tier, tokens, cost, budget pressure, `degraded`, fallback, `attempts`, `attempt_trail`, `cache_hit`, `stop_reason`, session, errors)
@@ -62,6 +63,36 @@ llmux is designed for agent loops with tool calling:
 - **Tool-aware routing**: requests with `tools`/`tool_choice`/`functions` or `tool` roles in history are routed only to models with `supports_tools: true`. The full OpenAI tool schema is passed through unchanged.
 - **Context size matters**: token estimation accounts for the growing message history **and** tool definitions; models whose context window is insufficient are automatically excluded.
 - **Session stickiness**: with header `x-llmux-session: <id>`, a loop stays on the same model (tool-call/tool-result consistency) as long as the budget allows.
+
+## Skill Injection
+
+LLMs tend to make silent assumptions, skip clarifying questions, build overly complex solutions, and touch more files than necessary. Skill injection counteracts this by prepending a behavioral contract to every request's system prompt — at the proxy level, tool-agnostic.
+
+**Built-in skills** (in `config/skills/`):
+
+| Skill | Effect |
+|-------|--------|
+| `precise` | Forces a pre-coding ritual: state assumptions, list planned files, name a simpler alternative, ask open questions before touching anything |
+| `explore` | Thinking-only mode — analysis, questions, trade-offs; no code changes |
+| `draft` | Fast prototyping; every shortcut must be marked `// DRAFT:` or `// TODO: verify` |
+
+**Activation** (priority order):
+
+1. `x-llmux-skill: <name>` header — for this request + persisted to the session
+2. Session store — skill set in a prior request with the same `x-llmux-session` id
+3. `skills.default` in config — applies to all requests with no header/session
+
+```bash
+# Activate for a single request
+curl ... -H 'x-llmux-skill: explore'
+
+# Deactivate for a session that has a sticky skill (or when a default is configured)
+curl ... -H 'x-llmux-skill: off'
+```
+
+**Custom skills**: drop any `<name>.md` file into `skills.directory` (default `config/skills/`) — the content is injected verbatim as the system-prompt prefix. The skill name for the header is the filename without `.md`.
+
+**Logging**: the active skill name is stored in the `skill` column of the `requests` table for every request.
 
 ## Dynamic Token/Cost Optimization
 
@@ -180,6 +211,7 @@ Optional headers:
 - `x-llmux-no-cache: true` — skip cache for this request
 - `x-llmux-no-fallback: true` — try only the primary model
 - `x-llmux-max-cost: 0.05` — reject (`402`) if estimated cost exceeds this value
+- `x-llmux-skill: <name|off>` — activate a named behavioral skill or disable injection for this request/session (see Skill Injection)
 
 Response header `x-llmux-cache: hit` marks a cached response.
 
@@ -197,6 +229,7 @@ See `config/llmux.example.yaml`. Key sections:
 - `cache` — `enabled`, `ttl_seconds`, `max_conversation_messages` (history guard), `eviction_interval_seconds`, optional `max_entries` (row cap), and optional `cache.semantic` (second stage): a local embedding model (`base_url`, `model`, optional `api_key_env`, `timeout_ms`, `threshold` default `0.85`) matches semantically similar prior requests on exact-cache miss (non-streaming only; off unless present with `enabled: true`)
 - `classifier.user_messages` — number of latest `user` messages the rule-based classifier derives `task_type` from (default `1`); the large static agent-client prefix (system prompt, tool schemas, history) is excluded so it doesn't skew the quality floor
 - `classifier.llm` — optional LLM classifier (off unless present with `enabled: true`): a small local model (`base_url`, `model`, optional `api_key_env`, `timeout_ms` default `1500`) determines `task_type`; on any error or timeout it falls back seamlessly to the rule-based path
+- `skills` — behavioral skill injection: `default` (skill name active for all requests, e.g. `precise`), `directory` (folder with `<name>.md` files, default `config/skills`), `inject_as` (`system_prepend` default or `system_append`). Disable per request with `x-llmux-skill: off`. Built-in skills: `precise` (surgical changes, think before coding), `explore` (analysis only, no code), `draft` (fast prototype with explicit TODO markers). Add your own by dropping a `.md` file into the skills directory.
 - `privacy.block_cloud_patterns` — triggers for local-only routing. Scan surface: user/tool message content **and** tool/function schemas. `privacy.scan_system` (default `false`) additionally scans injected `system`/`assistant` content — off by default so client boilerplate doesn't spuriously force `local_only`
 - `providers` — backends including `local: true` for local providers (Ollama), `kind: anthropic` for the native Anthropic adapter (translates to `/v1/messages`; non-streaming), `kind: echo` for the built-in demo provider (synthetic responses, no key/cloud — see `config/llmux.demo.yaml` and `llmux --demo`), `strip_params` to drop request fields the backend doesn't support (also per-model on `models[]`), `keys` for multiple weighted API keys (weighted-random selection; rotate on `401/402/403/429` before model fallback), and `prompt_caching` + `cache_billed_fraction` (default `0.1`) to discount the repeated prompt prefix in the **routing** cost estimate (real billing is unchanged)
 

@@ -11,6 +11,7 @@ mod logging;
 mod privacy;
 mod providers;
 mod router;
+mod skills;
 
 /// Deterministische Routing-Eval-Fixtures (Klassifikator + Selektor-Kalibrierung).
 #[cfg(test)]
@@ -191,11 +192,17 @@ async fn main() -> anyhow::Result<()> {
         h => h,
     };
     let display_addr = format!("{display_host}:{}", cfg.server.port);
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
     let state = Arc::new(AppState {
         cfg,
-        http: reqwest::Client::new(),
+        http,
         store,
         sessions: router::SessionStore::default(),
+        skill_sessions: skills::SkillSessionStore::default(),
+        breakers: router::CircuitBreaker::default(),
     });
 
     // Hintergrund-Eviction: abgelaufene Cache-Einträge + optionales Zeilenlimit.

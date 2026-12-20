@@ -36,6 +36,44 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub classifier: ClassifierConfig,
+    /// Skill-Injection: Verhaltensregeln werden als System-Prompt-Prefix in jeden
+    /// Request injiziert. Aktivierbar per Header `x-llmux-skill` oder Session-Sticky.
+    #[serde(default)]
+    pub skills: SkillsConfig,
+}
+
+/// Konfiguration der Skill-Injection.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    /// Aktiver Skill-Name (Dateiname ohne `.md`) der standardmäßig injiziert wird.
+    /// `None` = keine Injection außer per Header/Session.
+    pub default: Option<String>,
+    /// Verzeichnis mit den Skill-Markdown-Dateien.
+    pub directory: String,
+    /// Injection-Position relativ zur bestehenden System-Message.
+    pub inject_as: InjectAs,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            default: None,
+            directory: "config/skills".into(),
+            inject_as: InjectAs::SystemPrepend,
+        }
+    }
+}
+
+/// Wo der Skill-Inhalt in die System-Message eingefügt wird.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectAs {
+    /// Vor den bestehenden System-Prompt-Inhalt.
+    #[default]
+    SystemPrepend,
+    /// Nach dem bestehenden System-Prompt-Inhalt.
+    SystemAppend,
 }
 
 #[derive(Debug, Clone, Deserialize)]

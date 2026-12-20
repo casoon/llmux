@@ -34,6 +34,7 @@ export interface RequestRow {
   tool: string | null;
   session: string | null;
   project: string | null;
+  skill: string | null;
   task_type: string | null;
   model: string | null;
   provider: string | null;
@@ -101,6 +102,39 @@ export interface BudgetSeries {
   spent_today: number;
 }
 
+export interface QualityStats {
+  note: string;
+  tool_call_missing: number;
+  stop_reasons: { stop_reason: string; count: number }[];
+  by_model_task: {
+    model: string;
+    task_type: string | null;
+    requests: number;
+    success_rate: number;
+    error_rate: number;
+    fallback_rate: number;
+    cache_hit_rate: number;
+    avg_attempts: number;
+    tool_call_missing: number;
+  }[];
+  error_clusters: { reason: string; count: number }[];
+}
+
+export interface LatencyGroup {
+  provider?: string;
+  task_type?: string;
+  p50_ms: number;
+  p95_ms: number;
+  samples: number;
+}
+
+export interface LatencyStats {
+  by_provider: LatencyGroup[];
+  by_task: LatencyGroup[];
+  cache_hit_p50_ms: number;
+  provider_p50_ms: number;
+}
+
 /** Resolves the API base URL (see module header for the override precedence). */
 export function apiBase(): string {
   if (typeof window === 'undefined') return '';
@@ -151,4 +185,6 @@ export const api = {
     ),
   budgetSeries: (signal?: AbortSignal) =>
     getJson<BudgetSeries>('/api/stats/budget-series', signal),
+  quality: (signal?: AbortSignal) => getJson<QualityStats>('/api/stats/quality', signal),
+  latency: (signal?: AbortSignal) => getJson<LatencyStats>('/api/stats/latency', signal),
 };
