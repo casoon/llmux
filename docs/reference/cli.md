@@ -34,12 +34,15 @@ Dashboard + Stats API are served at /. Env: LLMUX_CONFIG, LLMUX_DB, RUST_LOG.
 
 ## HTTP endpoints
 
-| Method and path                | Auth                     | Purpose                                     |
-| ------------------------------ | ------------------------ | ------------------------------------------- |
-| `POST /v1/chat/completions`    | `Bearer auth.llmux_key`  | OpenAI-compatible proxy, streaming included |
-| `GET /healthz`                 | none                     | returns `ok`                                |
-| `GET /api/stats/*`             | none                     | [Stats API](../../stats-api/), read-only    |
-| `GET /`                        | none                     | embedded dashboard                          |
+| Method and path                | Auth                                           | Purpose                                                            |
+| ------------------------------ | ---------------------------------------------- | ------------------------------------------------------------------ |
+| `GET /v1/models`               | `Bearer auth.llmux_key`                        | OpenAI-compatible model list (`auto`, catalog models, aliases)     |
+| `POST /v1/chat/completions`    | `Bearer auth.llmux_key`                        | OpenAI-compatible proxy (streaming incl. Anthropic SSE translation)|
+| `POST /v1/messages`            | `Bearer auth.llmux_key` or `x-api-key`         | Native Anthropic ingress (e.g. Claude Code), non-stream & SSE      |
+| `POST /v1/responses`           | `Bearer auth.llmux_key`                        | OpenAI Responses API adapter (`instructions`/`input` → pipeline)   |
+| `GET /healthz`                 | none                                           | returns `ok`                                                       |
+| `GET /api/stats/*`             | none                                           | [Stats API](../../stats-api/), read-only                           |
+| `GET /`                        | none                                           | embedded dashboard                                                 |
 
 The Stats API and the dashboard are unauthenticated because llmux is meant to run
 locally. When you expose llmux beyond localhost, restrict `/api/` and `/` at the

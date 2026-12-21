@@ -39,35 +39,40 @@ The selector applies its steps in this order:
    `degraded`.
 4. **Cheapest viable.** Among the remaining models, the lowest estimated cost wins:
    input tokens plus `expected_output_ratio` times input tokens, at catalog prices.
-   Under the `interactive` profile, lowest expected p50 latency from the log comes
-   first and cost breaks ties. On equal rank, local models come first when
-   `privacy.local_first` is set, then the higher tier. With `x-llmux-session`, the
-   model chosen earlier in the session is kept while it stays valid.
+   Under the `interactive` profile, lowest expected p50 latency from the last 24 hours
+   of logged live responses comes first and cost breaks ties. On equal rank, local
+   models come first when `privacy.local_first` is set, then the higher tier. With
+   `x-llmux-session`, the model chosen earlier in the session is kept while it stays
+   valid (session store is TTL- and size-bounded).
 5. **Budget gate.** Only if even the cheapest candidate exceeds the remaining budget
    does llmux answer `402`.
 
 With the example config's budget rules, the allowed ceiling drops to tier 4 at 50 %
 utilisation, tier 2 at 80 % and tier 1 at 95 %.
 
-## Retry and fallback
+## Retry, circuit breaker and fallback
 
-| Provider answer         | Reaction                                                      |
-| ----------------------- | ------------------------------------------------------------- |
-| 5xx, 429, network error | retry the same model with jittered exponential backoff        |
-| 401, 402, 403           | rotate to the next key if configured, then the next model     |
-| other 4xx               | abort, no fallback                                            |
+| Provider answer            | Reaction                                                        |
+| -------------------------- | --------------------------------------------------------------- |
+| 5xx, 408, network error    | retry the same model with jittered exponential backoff          |
+| 401, 402, 403, 429         | rotate to the next key if configured, then try the next model   |
+| other 4xx                  | abort, no fallback                                              |
 
+After 3 consecutive failures, a per-`(provider, model)` circuit breaker opens for 45 s
+and skips that candidate whenever another candidate remains in the chain.
 `retry.max_retries`, `backoff_initial_ms` and `backoff_max_ms` tune the backoff.
 `x-llmux-no-fallback: true` limits a request to its primary model.
 
 ## Cache
 
-The exact-match cache keys on the selected model and the normalised request. A hit
-costs nothing and carries `x-llmux-cache: hit`. Conversations longer than
-`cache.max_conversation_messages` are not cached. Expired rows are removed every
-`eviction_interval_seconds`, and `max_entries` caps the table. The optional semantic
-stage (`cache.semantic`) compares embeddings of the user text against earlier requests
-to the same model after an exact miss (non-streaming requests only).
+The exact-match cache keys on the selected model and a SHA-256 digest of the normalised
+request. A hit costs nothing and carries `x-llmux-cache: hit`. Conversations longer than
+`cache.max_conversation_messages` are not cached. Streaming responses are buffered for
+caching only when caching is enabled (capped at 2 MiB); usage is parsed incrementally.
+Expired rows are removed every `eviction_interval_seconds`, and `max_entries` caps both
+`cache` and `semantic_cache`. The optional semantic stage (`cache.semantic`) compares
+embeddings of the user text against earlier requests to the same model after an exact
+miss (non-streaming requests only).
 
 ## Policy result
 

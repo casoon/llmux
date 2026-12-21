@@ -56,12 +56,12 @@ providers:
 
 | Key                      | Meaning                                                                                              |
 | ------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `kind`                   | default OpenAI-compatible; `anthropic` translates to `/v1/messages` (non-streaming); `echo` is the demo provider |
+| `kind`                   | default OpenAI-compatible; `anthropic` translates to `/v1/messages` (incl. `developer` role, vision blocks, and live SSE streaming); `echo` is the demo provider |
 | `local`                  | the provider stays eligible for `local_only` requests                                                 |
 | `api_key_env`            | environment variable holding the key; a provider whose key is missing is skipped                     |
 | `keys`                   | instead of `api_key_env`: several keys with `env`, `weight` and optional `allow` list; weighted-random choice, rotation on 401, 402, 403 and 429 |
 | `strip_params`           | request fields removed before sending (also per model)                                               |
-| `prompt_caching`         | discount the repeated prompt prefix in the routing estimate by `cache_billed_fraction`; billing is unchanged |
+| `prompt_caching`         | discount the repeated prompt prefix in the routing estimate and real-cost accounting (`cached_tokens` / `cache_read_input_tokens`) by `cache_billed_fraction` |
 
 ## `models`
 
@@ -78,8 +78,9 @@ models:
 
 Tier 1 means cheap or local, tier 5 top reasoning. Known capabilities: `tools`,
 `json_schema`, `vision`, `streaming`, `streaming_usage`, `large_context`, `reasoning`,
-`strict_tool_schema`. `supports_tools: true` is shorthand for `tools`. The example
-config lists eight models; five are shown here.
+`strict_tool_schema`. `supports_tools: true` is shorthand for `tools`.
+`stream_options.include_usage` is sent on streaming requests only for models that
+declare `streaming_usage`. The example config lists eight models; five are shown here.
 
 ## `classification`
 
@@ -152,6 +153,22 @@ cache:
 
 The optional `cache.semantic` block (`enabled`, `base_url`, `model`, `api_key_env`,
 `timeout_ms`, `threshold`, default `0.85`) adds an embedding-based second stage.
+`max_entries` caps both the exact-match `cache` and `semantic_cache` tables.
+
+## `skills`
+
+```yaml
+skills:
+  default: precise
+  directory: config/skills
+  inject_as: system_prepend
+```
+
+Injects `<directory>/<name>.md` into the first `system` or `developer` message
+(preserving content-block arrays and `cache_control` metadata). Priority:
+`x-llmux-skill` header → session-sticky value (TTL-bounded) → `skills.default`.
+Use `x-llmux-skill: off` to disable. Skill names must match `[a-zA-Z0-9_-]+` and
+cannot escape `skills.directory`.
 
 ## `privacy` and `classifier`
 
@@ -165,7 +182,11 @@ classifier:
   user_messages: 1
 ```
 
-With `local_first: true`, local models win ties on estimated cost. The privacy scan covers user and tool message content and tool or function schemas.
-`scan_system: true` also scans `system` and `assistant` content. The optional
+With `local_first: true`, local models win ties on estimated cost. The privacy scan
+runs built-in regexes for real secret formats (`sk-...`, `ghp_...`, `github_pat_...`,
+`AKIA...`, Slack tokens, JWTs, PEM private keys) plus `block_cloud_patterns` (prefix
+an entry with `re:` for regex matching). It covers user and tool message content and
+tool or function schemas. `scan_system: true` also scans `system`, `developer` and
+`assistant` content. The optional
 `classifier.llm` block (`enabled`, `base_url`, `model`, `api_key_env`, `timeout_ms`,
 default `1500`) lets a small local model choose the task type.
